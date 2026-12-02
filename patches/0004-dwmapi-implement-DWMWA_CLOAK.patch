@@ -1,0 +1,36 @@
+diff --git a/dlls/dwmapi/dwmapi_main.c b/dlls/dwmapi/dwmapi_main.c
+index 4b881b4..d5fa07b 100644
+--- a/dlls/dwmapi/dwmapi_main.c
++++ b/dlls/dwmapi/dwmapi_main.c
+@@ -102,6 +102,31 @@ HRESULT WINAPI DwmSetWindowAttribute(HWND hwnd, DWORD attributenum, LPCVOID attr
+ {
+     static BOOL once;
+ 
++    if (attributenum == DWMWA_CLOAK && attribute && size >= sizeof(BOOL) && IsWindow(hwnd))
++    {
++        BOOL cloak = *(const BOOL *)attribute;
++        BOOL is_cloaked = GetPropW(hwnd, L"__wine_dwm_cloaked") != NULL;
++
++        TRACE("(%p, DWMWA_CLOAK, %d)\n", hwnd, cloak);
++        if (cloak && !is_cloaked)
++        {
++            LONG_PTR orig = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
++            SetPropW(hwnd, L"__wine_dwm_cloak_exstyle", (HANDLE)orig);
++            SetPropW(hwnd, L"__wine_dwm_cloaked", (HANDLE)1);
++            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, orig | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
++            SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
++        }
++        else if (!cloak && is_cloaked)
++        {
++            LONG_PTR orig = (LONG_PTR)GetPropW(hwnd, L"__wine_dwm_cloak_exstyle");
++            RemovePropW(hwnd, L"__wine_dwm_cloaked");
++            RemovePropW(hwnd, L"__wine_dwm_cloak_exstyle");
++            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
++            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, orig);
++        }
++        return S_OK;
++    }
++
+     if (!once++) FIXME("(%p, %lx, %p, %lx) stub\n", hwnd, attributenum, attribute, size);
+ 
+     return S_OK;

@@ -1,0 +1,482 @@
+#!/usr/bin/env python3
+"""
+wand-proton / impulse-proton — Steam Proton wrapper for Impulse & Wand 12 on Linux.
+
+Usage in Steam Launch Options:
+    impulse-proton %command%
+    wand-proton %command%
+
+Standalone usage (for testing or adjusting scale):
+    impulse-proton --standalone [--appid 1091500] [--scale 90]
+    wand-proton --standalone [--appid 1091500] [--scale 100]
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+WP_DIR = HOME / ".local/share/wand-proton"
+CFG_DIR = HOME / ".config/wand-proton"
+CFG_FILE = CFG_DIR / "config.json"
+STEAM_DIR = HOME / ".local/share/Steam"
+COMPAT_TOOLS_DIR = STEAM_DIR / "compatibilitytools.d"
+PATCHED_CACHY = COMPAT_TOOLS_DIR / "Proton-CachyOS-Wand"
+WV2_VERSION = "158.0.4370.45"
+
+DEFAULT_CONFIG = {
+    "client": "impulse",          # "impulse" or "wand"
+    "scale_percent": 90,          # 65..150 (maps to LogPixels = round(96 * pct / 100))
+    "borderless_dark": True,      # removes white window outlines
+    "close_on_game_exit": True,   # closes trainer when game exits
+    "default_appid": "1091500",   # Cyberpunk 2077 real Steam prefix for standalone tests
+}
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    if CFG_FILE.is_file():
+        try:
+            cfg.update(json.loads(CFG_FILE.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    CFG_DIR.mkdir(parents=True, exist_ok=True)
+    CFG_FILE.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+
+def linux_to_wine_path(p: str) -> str:
+    ap = os.path.abspath(p)
+    if ap.startswith("/var/home/"):
+        ap = "/home/" + ap[len("/var/home/"):]
+    return "Z:" + ap.replace("/", "\\")
+
+
+def update_wine_reg_file(reg_path: Path, updates: dict[str, dict[str, str]]) -> None:
+    """
+    Idempotently update Wine .reg files (user.reg / system.reg).
+    `updates` maps escaped Wine section names (e.g. 'Control Panel\\\\Desktop')
+    to {key_name: raw_wine_reg_value} where raw_wine_reg_value is already formatted
+    like '"N"' or 'dword:00000060'.
+    """
+    if not reg_path.is_file():
+        return
+    text = reg_path.read_text(encoding="utf-8", errors="surrogateescape")
+    lines = text.splitlines(keepends=True)
+
+    section_re = re.compile(r"^\[([^\]]+)\]")
+    kv_re = re.compile(r'^"([^"]*)"=(.*)$')
+
+    # Map existing sections to their line ranges
+    sections: dict[str, tuple[int, int]] = {}
+    cur_sec = None
+    cur_start = 0
+    for i, line in enumerate(lines):
+        m = section_re.match(line)
+        if m:
+            if cur_sec is not None:
+                sections[cur_sec] = (cur_start, i)
+            cur_sec = m.group(1)
+            cur_start = i
+    if cur_sec is not None:
+        sections[cur_sec] = (cur_start, len(lines))
+
+    # Apply updates to existing sections (from bottom to top so indices stay valid)
+    to_append: list[tuple[str, dict[str, str]]] = []
+    existing_updates: list[tuple[int, int, str, dict[str, str]]] = []
+    for sec, kv_map in updates.items():
+        if sec in sections:
+            s, e = sections[sec]
+            existing_updates.append((s, e, sec, kv_map))
+        else:
+            to_append.append((sec, kv_map))
+
+    existing_updates.sort(key=lambda x: x[0], reverse=True)
+    for s, e, _sec, kv_map in existing_updates:
+        block = list(lines[s:e])
+        remaining = dict(kv_map)
+        new_block = []
+        for line in block:
+            m = kv_re.match(line.rstrip("\r\n"))
+            if m and m.group(1) in remaining:
+                k = m.group(1)
+                new_block.append(f'"{k}"={remaining.pop(k)}\n')
+            else:
+                new_block.append(line)
+        if remaining:
+            # Insert before trailing blank lines
+            insert_at = len(new_block)
+            while insert_at > 1 and new_block[insert_at - 1].strip() == "":
+                insert_at -= 1
+            extra = [f'"{k}"={v}\n' for k, v in remaining.items()]
+            new_block[insert_at:insert_at] = extra
+        lines[s:e] = new_block
+
+    if to_append:
+        ts = int(time.time())
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        for sec, kv_map in to_append:
+            lines.append(f"\n[{sec}] {ts}\n")
+            for k, v in kv_map.items():
+                lines.append(f'"{k}"={v}\n')
+
+    reg_path.write_text("".join(lines), encoding="utf-8", errors="surrogateescape")
+
+
+def write_steam_vdf(pfx: Path) -> None:
+    steam_wine = pfx / "drive_c/Program Files (x86)/Steam"
+    (steam_wine / "steamapps").mkdir(parents=True, exist_ok=True)
+    (steam_wine / "config").mkdir(parents=True, exist_ok=True)
+
+    login_src = STEAM_DIR / "config/loginusers.vdf"
+    if login_src.is_file():
+        dst = steam_wine / "config/loginusers.vdf"
+        if dst.is_symlink() or dst.exists():
+            dst.unlink()
+        dst.symlink_to(login_src)
+
+    vdf_src = STEAM_DIR / "steamapps/libraryfolders.vdf"
+    if vdf_src.is_file():
+        txt = vdf_src.read_text(encoding="utf-8", errors="replace")
+        def conv(m: re.Match) -> str:
+            wp = "Z:" + m.group(1).replace("/", "\\\\")
+            return f'"path"\t\t"{wp}"'
+        out = re.sub(r'"path"\s+"(/[^"]+)"', conv, txt)
+        (steam_wine / "steamapps/libraryfolders.vdf").write_text(out, encoding="utf-8")
+
+
+def safe_symlink(target: Path, link_path: Path) -> None:
+    if not target.exists():
+        return
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    if link_path.is_symlink():
+        if link_path.resolve() == target.resolve():
+            return
+        link_path.unlink()
+    elif link_path.exists():
+        # Preserve any non-empty real folder by backing it up once
+        backup = link_path.with_name(link_path.name + ".pre-wand-proton.bak")
+        if not backup.exists():
+            link_path.rename(backup)
+        else:
+            shutil.rmtree(link_path)
+    link_path.symlink_to(target)
+
+
+def safe_copy(src: Path, dst: Path) -> None:
+    if not src.is_file():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_symlink():
+        dst.unlink()
+    shutil.copy2(src, dst)
+
+
+def prepare_prefix(compat_data: Path, cfg: dict) -> None:
+    pfx = compat_data / "pfx"
+    if not (pfx / "drive_c").is_dir():
+        return
+
+    user_dir = pfx / "drive_c/users/steamuser"
+    app_local = user_dir / "AppData/Local"
+    app_roam = user_dir / "AppData/Roaming"
+
+    # 1. Shared Wand runtime, Wand login, Impulse app+session
+    safe_symlink(WP_DIR / "Wand", app_local / "Wand")
+    safe_symlink(WP_DIR / "roaming", app_roam / "Wand")
+    safe_symlink(WP_DIR / "Impulse", app_local / "Impulse")
+
+    # 2. Shared Microsoft Edge WebView2 Runtime (instant across all Steam prefixes!)
+    if (WP_DIR / "webview2").is_dir():
+        wv_app = pfx / "drive_c/Program Files (x86)/Microsoft/EdgeWebView/Application"
+        wv_app.mkdir(parents=True, exist_ok=True)
+        safe_symlink(WP_DIR / "webview2", wv_app / WV2_VERSION)
+
+    # 3. Genuine Microsoft version.dll (ONLY needed for official Wand 12 client, never Impulse!)
+    sys32 = pfx / "drive_c/windows/system32"
+    syswow64 = pfx / "drive_c/windows/syswow64"
+    if cfg.get("client") == "wand":
+        if sys32.is_dir():
+            safe_copy(WP_DIR / "dlls/x64/version.dll", sys32 / "version.dll")
+        if syswow64.is_dir():
+            safe_copy(WP_DIR / "dlls/x86/version.dll", syswow64 / "version.dll")
+
+    # 4. Patched Wine 11.0 DLLs in system32 (also present in Proton-CachyOS-Wand)
+    patch_dir = WP_DIR / "patches/wine11/x86_64-windows"
+    if patch_dir.is_dir() and sys32.is_dir():
+        for dll in ("crypt32.dll", "dwrite.dll", "directmanipulation.dll", "uiautomationcore.dll", "dwmapi.dll"):
+            safe_copy(patch_dir / dll, sys32 / dll)
+
+    # 5. Steam library mapping so Impulse & Wand detect all Steam games
+    write_steam_vdf(pfx)
+
+    # 6. Registry updates (scale DPI, dark zero-border fix, keyboard layout, WebView2 key)
+    scale_pct = max(65, min(150, int(cfg.get("scale_percent", 90))))
+    dpi = round(96 * scale_pct / 100)
+    dpi_hex = f"dword:{dpi:08x}"
+
+    user_updates: dict[str, dict[str, str]] = {
+        r"Control Panel\\Desktop": {
+            "LogPixels": dpi_hex,
+        },
+        r"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize": {
+            "AppsUseLightTheme": "dword:00000000",
+            "SystemUsesLightTheme": "dword:00000000",
+        },
+        r"Software\\Valve\\Steam": {
+            "SteamPath": '"C:/Program Files (x86)/Steam"',
+            "SteamExe": '"C:/Program Files (x86)/Steam/steam.exe"',
+        },
+    }
+    if cfg.get("borderless_dark", True):
+        user_updates[r"Software\\Wine\\X11 Driver"] = {
+            "Decorated": '"N"',
+            "Managed": '"Y"',
+        }
+        user_updates[r"Control Panel\\Desktop\\WindowMetrics"] = {
+            "BorderWidth": '"0"',
+            "PaddedBorderWidth": '"0"',
+        }
+        user_updates[r"Control Panel\\Colors"] = {
+            "Window": '"11 13 10"',
+            "WindowFrame": '"11 13 10"',
+            "ActiveBorder": '"11 13 10"',
+            "InactiveBorder": '"11 13 10"',
+            "AppWorkSpace": '"11 13 10"',
+            "Background": '"11 13 10"',
+            "ButtonFace": '"11 13 10"',
+            "ButtonHilight": '"11 13 10"',
+            "ButtonLight": '"11 13 10"',
+            "ButtonShadow": '"11 13 10"',
+            "ButtonDkShadow": '"11 13 10"',
+            "ButtonAlternateFace": '"11 13 10"',
+            "ActiveTitle": '"11 13 10"',
+            "InactiveTitle": '"11 13 10"',
+            "GradientActiveTitle": '"11 13 10"',
+            "GradientInactiveTitle": '"11 13 10"',
+            "Hilight": '"198 255 61"',
+        }
+    else:
+        user_updates[r"Software\\Wine\\X11 Driver"] = {
+            "Decorated": '"Y"',
+            "Managed": '"Y"',
+        }
+
+    update_wine_reg_file(pfx / "user.reg", user_updates)
+
+    sys_updates: dict[str, dict[str, str]] = {
+        r"System\\CurrentControlSet\\Control\\Keyboard Layouts\\00000409": {
+            "Layout Text": '"US"',
+        },
+        r"Software\\Wow6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}": {
+            "pv": f'"{WV2_VERSION}"',
+            "name": '"Microsoft Edge WebView2 Runtime"',
+            "location": f'"C:\\\\Program Files (x86)\\\\Microsoft\\\\EdgeWebView\\\\Application\\\\{WV2_VERSION}"',
+        },
+    }
+    # Clear stale NVIDIA NGX overlay keys unless user_settings.py explicitly enables PROTON_DLSS_INDICATOR
+    us = compat_data / "user_settings.py"
+    if not (us.is_file() and '"PROTON_DLSS_INDICATOR": "1"' in us.read_text(encoding="utf-8", errors="ignore")):
+        sys_reg = pfx / "system.reg"
+        if sys_reg.is_file() and "NGXCore" in sys_reg.read_text(encoding="utf-8", errors="ignore"):
+            sys_updates[r"Software\\NVIDIA Corporation\\Global\\NGXCore"] = {
+                "ShowDlssIndicator": "dword:00000000",
+                "DLSSG_IndicatorText": "dword:00000000",
+            }
+    update_wine_reg_file(pfx / "system.reg", sys_updates)
+
+    # 7. Copy silent Win64 helper into prefix
+    temp_dir = pfx / "drive_c/windows/temp"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    if (WP_DIR / "bin/wand_launch.exe").is_file():
+        shutil.copy2(WP_DIR / "bin/wand_launch.exe", temp_dir / "wand_launch.exe")
+
+
+def get_trainer_cmd(client: str) -> tuple[str, str]:
+    if client == "wand":
+        wand_exe = r"C:\users\steamuser\AppData\Local\Wand\app-12.76.0\Wand.exe"
+        # Discover newest app-* folder if Wand updated itself
+        wand_root = WP_DIR / "Wand"
+        app_dirs = sorted(wand_root.glob("app-*"), reverse=True)
+        for d in app_dirs:
+            if (d / "Wand.exe").is_file():
+                wand_exe = rf"C:\users\steamuser\AppData\Local\Wand\{d.name}\Wand.exe"
+                break
+        return (wand_exe, "--force-device-scale-factor=1 --no-sandbox --disable-direct-composition")
+    return (r"C:\users\steamuser\AppData\Local\Impulse\Impulse.exe", "")
+
+
+def merge_env(env: dict, cfg: dict) -> dict:
+    env = dict(env)
+    env["GPUI_DISABLE_DIRECT_COMPOSITION"] = "1"
+    env["WEBVIEW2_BROWSER_EXECUTABLE_FOLDER"] = (
+        rf"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\{WV2_VERSION}"
+    )
+    overrides = "uiautomationcore=b;directmanipulation=b"
+    if cfg.get("client") == "wand":
+        overrides += ";version=n,b"
+    existing = env.get("WINEDLLOVERRIDES", "")
+    env["WINEDLLOVERRIDES"] = f"{existing};{overrides}" if existing else overrides
+
+    # Allow SteamLinuxRuntime pressure-vessel to access our shared symlinks (use realpath for /var/home on Bazzite!)
+    pv_rw = env.get("PRESSURE_VESSEL_FILESYSTEMS_RW", "")
+    extra_rw = f"{os.path.realpath(WP_DIR)}:{os.path.realpath(CFG_DIR)}"
+    env["PRESSURE_VESSEL_FILESYSTEMS_RW"] = f"{pv_rw}:{extra_rw}" if pv_rw else extra_rw
+
+    # Keep Proton-CachyOS Latest mounted read-only too so any existing prefix symlinks stay valid inside srt-bwrap
+    cachy_real = os.path.realpath(COMPAT_TOOLS_DIR / "Proton-CachyOS Latest")
+    if os.path.isdir(cachy_real):
+        pv_ro = env.get("PRESSURE_VESSEL_FILESYSTEMS_RO", "")
+        env["PRESSURE_VESSEL_FILESYSTEMS_RO"] = f"{pv_ro}:{cachy_real}" if pv_ro else cachy_real
+
+    # Prepend Proton-CachyOS-Wand to STEAM_COMPAT_TOOL_PATHS (while keeping Proton-CachyOS Latest mounted)
+    if PATCHED_CACHY.is_dir() and "STEAM_COMPAT_TOOL_PATHS" in env:
+        wand_real = os.path.realpath(PATCHED_CACHY)
+        if wand_real not in env["STEAM_COMPAT_TOOL_PATHS"]:
+            env["STEAM_COMPAT_TOOL_PATHS"] = f"{wand_real}:{env['STEAM_COMPAT_TOOL_PATHS']}"
+    return env
+
+
+def quote_win_arg(arg: str) -> str:
+    if not arg or any(c in arg for c in (' ', '\t', '"')):
+        return '"' + arg.replace('"', '\\"') + '"'
+    return arg
+
+
+def run_standalone(cfg: dict, appid: str | None) -> int:
+    appid = appid or cfg.get("default_appid", "1091500")
+    compat_data = STEAM_DIR / "steamapps/compatdata" / appid
+    if not (compat_data / "pfx").is_dir():
+        print(f"Steam prefix not found for AppID {appid}: {compat_data}", file=sys.stderr)
+        return 1
+
+    prepare_prefix(compat_data, cfg)
+    proton_bin = PATCHED_CACHY / "proton"
+    if not proton_bin.is_file():
+        print(f"Patched Proton not found: {proton_bin}", file=sys.stderr)
+        return 1
+
+    trainer_exe, trainer_args = get_trainer_cmd(cfg["client"])
+    env = merge_env(os.environ, cfg)
+    env["STEAM_COMPAT_DATA_PATH"] = str(compat_data)
+    env["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = str(STEAM_DIR)
+    env["SteamAppId"] = str(appid)
+    env["SteamGameId"] = str(appid)
+
+    cmd = [str(proton_bin), "run", trainer_exe]
+    if trainer_args:
+        cmd.extend(trainer_args.split())
+    os.execvpe(cmd[0], cmd, env)
+    return 0
+
+
+def run_steam_wrapper(argv: list[str], cfg: dict) -> int:
+    compat_str = os.environ.get("STEAM_COMPAT_DATA_PATH", "")
+    compat_data = Path(compat_str) if compat_str else None
+    env = merge_env(os.environ, cfg)
+
+    # Rewrite Proton-CachyOS Latest -> Proton-CachyOS-Wand in command line
+    new_argv = []
+    for a in argv:
+        if PATCHED_CACHY.is_dir() and "Proton-CachyOS Latest" in a:
+            a = a.replace("Proton-CachyOS Latest", "Proton-CachyOS-Wand")
+        new_argv.append(a)
+
+    if compat_data and (compat_data / "pfx").is_dir():
+        prepare_prefix(compat_data, cfg)
+
+        # Find `.../proton waitforexitandrun <game_exe> [args...]`
+        verb_idx = -1
+        for i, a in enumerate(new_argv):
+            if a in ("waitforexitandrun", "run") and i > 0 and new_argv[i - 1].endswith("/proton"):
+                verb_idx = i
+                break
+
+        if verb_idx != -1 and verb_idx + 1 < len(new_argv):
+            game_exe_linux = new_argv[verb_idx + 1]
+            game_args = new_argv[verb_idx + 2:]
+
+            game_exe_win = (
+                game_exe_linux
+                if (len(game_exe_linux) >= 2 and game_exe_linux[1] == ":")
+                else linux_to_wine_path(game_exe_linux)
+            )
+            game_dir_win = (
+                linux_to_wine_path(os.path.dirname(game_exe_linux))
+                if os.path.exists(game_exe_linux)
+                else ""
+            )
+            game_cmd_win = " ".join([quote_win_arg(game_exe_win)] + [quote_win_arg(x) for x in game_args])
+
+            trainer_exe, trainer_args = get_trainer_cmd(cfg["client"])
+            close_flag = "1" if cfg.get("close_on_game_exit", True) else "0"
+
+            job_file = compat_data / "pfx/drive_c/windows/temp/wand_proton_job.txt"
+            job_content = f"{trainer_exe}\n{trainer_args}\n{close_flag}\n{game_dir_win}\n{game_cmd_win}\n"
+            job_file.write_text(job_content, encoding="utf-8")
+
+            # Replace <game_exe> [args...] with our silent Win64 launcher inside the same container!
+            new_argv = new_argv[: verb_idx + 1] + [r"C:\windows\temp\wand_launch.exe"]
+
+    try:
+        (WP_DIR / "last-launch.log").write_text(
+            f"compat_data={compat_data}\norig_argv={argv}\nnew_argv={new_argv}\n"
+            f"STEAM_COMPAT_TOOL_PATHS={env.get('STEAM_COMPAT_TOOL_PATHS')}\n"
+            f"PRESSURE_VESSEL_FILESYSTEMS_RW={env.get('PRESSURE_VESSEL_FILESYSTEMS_RW')}\n",
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+    os.execvpe(new_argv[0], new_argv, env)
+    return 0
+
+
+def main() -> int:
+    cfg = load_config()
+    prog = os.path.basename(sys.argv[0]).lower()
+    if "impulse" in prog:
+        cfg["client"] = "impulse"
+    elif "WAND_CLIENT" in os.environ:
+        cfg["client"] = os.environ["WAND_CLIENT"].lower()
+
+    if "WAND_SCALE" in os.environ:
+        try:
+            cfg["scale_percent"] = int(os.environ["WAND_SCALE"])
+        except ValueError:
+            pass
+
+    args = sys.argv[1:]
+    if not args or args[0] == "--standalone":
+        appid = None
+        i = 1 if (args and args[0] == "--standalone") else 0
+        while i < len(args):
+            if args[i] == "--appid" and i + 1 < len(args):
+                appid = args[i + 1]
+                i += 2
+            elif args[i] == "--scale" and i + 1 < len(args):
+                cfg["scale_percent"] = int(args[i + 1])
+                save_config(cfg)
+                i += 2
+            elif args[i] == "--client" and i + 1 < len(args):
+                cfg["client"] = args[i + 1].lower()
+                save_config(cfg)
+                i += 2
+            else:
+                i += 1
+        return run_standalone(cfg, appid)
+
+    return run_steam_wrapper(args, cfg)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

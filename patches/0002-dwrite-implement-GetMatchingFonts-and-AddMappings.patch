@@ -1,0 +1,111 @@
+diff --git a/dlls/dwrite/analyzer.c b/dlls/dwrite/analyzer.c
+index 8548d85..e5fec78 100644
+--- a/dlls/dwrite/analyzer.c
++++ b/dlls/dwrite/analyzer.c
+@@ -2880,9 +2880,27 @@ failed:
+ 
+ static HRESULT WINAPI fontfallbackbuilder_AddMappings(IDWriteFontFallbackBuilder *iface, IDWriteFontFallback *fallback)
+ {
+-    FIXME("%p, %p stub.\n", iface, fallback);
++    struct dwrite_fontfallback *src;
++    const struct fallback_data *data;
++    size_t i;
+ 
+-    return E_NOTIMPL;
++    TRACE("%p, %p.\n", iface, fallback);
++
++    if (!fallback)
++        return E_INVALIDARG;
++
++    src = impl_from_IDWriteFontFallback1((IDWriteFontFallback1 *)fallback);
++    data = (src->data.count == ~0u) ? &system_fallback : &src->data;
++    for (i = 0; i < data->count; ++i)
++    {
++        const struct fallback_mapping *m = &data->mappings[i];
++        HRESULT hr = fontfallbackbuilder_AddMapping(iface, m->ranges, m->ranges_count,
++                (WCHAR const **)m->families, m->families_count, m->collection, NULL, NULL, m->scale);
++        if (FAILED(hr))
++            return hr;
++    }
++
++    return S_OK;
+ }
+ 
+ static HRESULT fallbackbuilder_init_fallback_data(const struct dwrite_fontfallback_builder *builder,
+diff --git a/dlls/dwrite/font.c b/dlls/dwrite/font.c
+index c1aae46..ce75edc 100644
+--- a/dlls/dwrite/font.c
++++ b/dlls/dwrite/font.c
+@@ -7469,6 +7469,14 @@ static IDWriteLocalizedStrings * fontset_entry_get_property(struct dwrite_fontse
+         opentype_get_font_info_strings(&stream_desc, DWRITE_INFORMATIONAL_STRING_SUPPORTED_SCRIPT_LANGUAGE_TAG, &value);
+     else if (property == DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME)
+         opentype_get_font_info_strings(&stream_desc, DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES, &value);
++    else if (property == DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME)
++        opentype_get_font_info_strings(&stream_desc, DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES, &value);
++    else if (property == DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME)
++    {
++        opentype_get_font_info_strings(&stream_desc, DWRITE_INFORMATIONAL_STRING_TYPOGRAPHIC_FAMILY_NAMES, &value);
++        if (!value)
++            opentype_get_font_info_strings(&stream_desc, DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES, &value);
++    }
+     else
+         WARN("Unsupported property %u.\n", property);
+ 
+@@ -7639,9 +7647,55 @@ static BOOL fontset_entry_is_matching(struct dwrite_fontset_entry *entry, DWRITE
+ static HRESULT WINAPI dwritefontset_GetMatchingFonts_(IDWriteFontSet3 *iface, WCHAR const *family, DWRITE_FONT_WEIGHT weight,
+         DWRITE_FONT_STRETCH stretch,  DWRITE_FONT_STYLE style, IDWriteFontSet **fontset)
+ {
+-    FIXME("%p, %s, %d, %d, %d, %p.\n", iface, debugstr_w(family), weight, stretch, style, fontset);
++    struct dwrite_fontset *set = impl_from_IDWriteFontSet3(iface);
++    struct dwrite_fontset_entry **entries;
++    unsigned int i, matched_count = 0;
++    struct dwrite_fontset *object;
+ 
+-    return E_NOTIMPL;
++    TRACE("%p, %s, %d, %d, %d, %p.\n", iface, debugstr_w(family), weight, stretch, style, fontset);
++
++    if (!family || !fontset)
++        return E_INVALIDARG;
++
++    if (!(object = calloc(1, sizeof(*object))))
++        return E_OUTOFMEMORY;
++
++    if (set->count && !(entries = calloc(set->count, sizeof(*entries))))
++    {
++        free(object);
++        return E_OUTOFMEMORY;
++    }
++    if (!set->count)
++        entries = NULL;
++
++    for (i = 0; i < set->count; ++i)
++    {
++        IDWriteLocalizedStrings *value;
++        BOOL matched = FALSE;
++
++        if ((value = fontset_entry_get_property(set->entries[i], DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME)))
++        {
++            matched = localizedstrings_contains(value, family);
++            IDWriteLocalizedStrings_Release(value);
++        }
++        if (!matched && (value = fontset_entry_get_property(set->entries[i], DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME)))
++        {
++            matched = localizedstrings_contains(value, family);
++            IDWriteLocalizedStrings_Release(value);
++        }
++        if (matched)
++            entries[matched_count++] = addref_fontset_entry(set->entries[i]);
++    }
++
++    if (!matched_count)
++    {
++        free(entries);
++        entries = NULL;
++    }
++
++    init_fontset(object, set->factory, entries, matched_count, FALSE);
++    *fontset = (IDWriteFontSet *)&object->IDWriteFontSet3_iface;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI dwritefontset_GetMatchingFonts(IDWriteFontSet3 *iface, DWRITE_FONT_PROPERTY const *props, UINT32 count,

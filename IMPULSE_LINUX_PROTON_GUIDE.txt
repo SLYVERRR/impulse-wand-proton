@@ -1,0 +1,383 @@
+================================================================================
+Running Impulse (v0.8.1) + Wand 12 Trainers on Linux / Steam Proton
+================================================================================
+
+Tested on:
+- OS: Bazzite (Fedora 43 / Linux, Wayland + KDE Plasma)
+- Proton: Proton-CachyOS Latest (wine-11.0, ntsync) & GE-Proton10-34 (wine-10.0)
+- Games verified: Cyberpunk 2077 (Steam) & Assassin's Creed Black Flag Resynced
+
+Everything below uses 100% legitimate Win32 API implementations in upstream Wine
+-- no binary patching of Impulse or Wand, no Authenticode spoofing.
+
+
+--------------------------------------------------------------------------------
+1. EXECUTIVE SUMMARY (THE 5 GAPS ON STOCK WINE / PROTON)
+--------------------------------------------------------------------------------
+
+Impulse runs smoothly under Wine 11 / Proton with zero startup errors, automatic
+Steam library detection, WebView2 session handoff, and full trainer attachment
+once these 5 gaps are bridged:
+
+1) Trainer Plugin Trust (crypt32.dll)
+   - Symptom: tophat_service_x64.dll fails plugin signature verification
+     (verification_error / CRYPT_E_NOT_FOUND 0x80092004).
+   - Fix: Implement CERT_SHA256_HASH_PROP_ID (107) in Wine's crypt32.dll.
+   - Where: Upstream Wine / Proton.
+
+2) GPUI DirectWrite Font Resolution (dwrite.dll)
+   - Symptom: Panic "failed to resolve font '.SystemUIFont'" (E_NOTIMPL at
+     gpui-pre-windows/src/direct_write.rs:384) + 6x E_NOTIMPL errors at
+     direct_write.rs:395.
+   - Fix: Implement IDWriteFontSet::GetMatchingFonts (family overload) and
+     IDWriteFontFallbackBuilder::AddMappings in Wine's dwrite.dll.
+   - Where: Upstream Wine / Proton.
+
+3) GPUI Swapchain (DirectComposition)
+   - Symptom: Panic "Creating DirectX renderer: Not implemented (0x80004001)"
+     because neither DXVK nor WineD3D implements CreateSwapChainForComposition.
+   - Fix: Set GPUI_DISABLE_DIRECT_COMPOSITION=1 (falls back to
+     CreateSwapChainForHwnd cleanly on DXVK).
+   - Where: Impulse / gpui-pre-windows (auto-fallback) or env var.
+
+4) GPUI Direct Manipulation
+   - Symptom: Panic "initializing Direct Manipulation: Not implemented
+     (0x80004001)" at crates/app/src/main.rs:91.
+   - Fix: Return S_OK for non-essential touch viewport stubs in Wine's
+     directmanipulation.dll (or treat E_NOTIMPL as non-fatal in Impulse).
+   - Where: Impulse / gpui-pre-windows (non-fatal fallback) or Wine.
+
+5) Missing uiautomationcore.dll & WebView2 Runtime
+   - Symptom: STATUS_DLL_NOT_FOUND (0xc0000135) on Proton builds that strip
+     uiautomationcore.dll (such as Proton-CachyOS); WebView2 missing in fresh
+     prefixes.
+   - Fix: Provide Wine 11.0 uiautomationcore.dll + official Microsoft Edge
+     WebView2 Runtime (158.x).
+
+
+--------------------------------------------------------------------------------
+2. SUGGESTIONS FOR IMPULSE (tweak-for-me/impulse) TO WORK BETTER ON WINE/PROTON
+--------------------------------------------------------------------------------
+
+None of these affect native Windows behavior, and each one removes a major
+blocker for Linux / Steam Deck / Proton users:
+
+1) Auto-fallback when CreateSwapChainForComposition returns E_NOTIMPL:
+   - Neither DXVK nor WineD3D implements CreateSwapChainForComposition.
+   - GPUI_DISABLE_DIRECT_COMPOSITION=1 already makes Impulse render cleanly via
+     CreateSwapChainForHwnd on DXVK.
+   - Automatically falling back when CreateSwapChainForComposition fails with
+     E_NOTIMPL (or detecting Wine via ntdll!wine_get_version) removes the need
+     for manual environment variables.
+
+2) Treat Direct Manipulation E_NOTIMPL as non-fatal:
+   - Currently crates/app/src/main.rs:91 panics when Direct Manipulation returns
+     E_NOTIMPL.
+   - Direct Manipulation is only needed for Windows precision touchpad / touch
+     inertia; normal desktop mouse scrolling works fine without it. Treating
+     E_NOTIMPL as "disabled" avoids needing a patched directmanipulation.dll.
+
+3) Optional / delay-load uiautomationcore.dll:
+   - Popular custom Proton builds (e.g. Proton-CachyOS) omit uiautomationcore.dll,
+     causing Impulse.exe to fail at PE load time with 0xc0000135. Delay-loading
+     or guarding accessibility calls avoids hard startup crashes.
+
+4) Re-entrancy guard in gpui-pre during first-run WebView2 sign-in:
+   - On Wine, the first time WebView2 creates its hidden tao window and finishes
+     initial sign-in, Wine can synchronously pump a window message while GPUI
+     holds a mutable borrow of App:
+       ERROR gpui-pre/src/window.rs:2334 - dispatching input for window
+       WindowId(1v1): RefCell already borrowed
+       panicked at gpui-pre/src/app/async_context.rs:66:27
+   - After the session is saved to session.bin and trainers are cached, later
+     launches do not hit this panic. Deferring input dispatch when App is
+     already mutably borrowed makes first-run WebView2 sign-in crash-free.
+
+5) Built-in UI Scale setting & dark border fallback:
+   - On Linux Wayland mixed-DPI setups (e.g. 125% laptop + 100% external monitor),
+     XWayland scales 96 DPI windows unevenly. An in-app UI scale multiplier
+     (e.g. 75%-150%) helps both multi-monitor Windows and Linux users.
+   - When DirectComposition is disabled on Wine, DwmSetWindowAttribute
+     (DWMWA_BORDER_COLOR) is a no-op, so Win32 classic WM_NCPAINT highlight
+     colors (COLOR_BTNHIGHLIGHT / COLOR_3DLIGHT) can paint a thin 1px white
+     outline unless darkened in the Wine prefix registry.
+
+
+--------------------------------------------------------------------------------
+3. UPSTREAM WINE 11.0 PATCHES (EXACT UNIFIED DIFFS)
+--------------------------------------------------------------------------------
+
+=== PATCH A: crypt32 -- Implement CERT_SHA256_HASH_PROP_ID (107) ===
+
+Root cause (also why Wand 12.x broke on Linux/Proton):
+Wand's injected tophat_service_x64.dll verifies trainer plugins (such as
+TrainerLibPlugin_x64.dll) with WinVerifyTrust (succeeds with 0x00000000), grabs
+the leaf signer cert via WTHelperProvDataFromStateData +
+WTHelperGetProvSignerFromChain, and then calls:
+
+  CertGetCertificateContextProperty(pCert, 107 /* CERT_SHA256_HASH_PROP_ID */, ...)
+
+Upstream Wine (both 10.0 and 11.0) does not define or implement
+CERT_SHA256_HASH_PROP_ID (107), returning FALSE / CRYPT_E_NOT_FOUND (0x80092004).
+
+--- a/include/wincrypt.h
++++ b/include/wincrypt.h
+@@ -2538,6 +2538,7 @@ static const WCHAR CERT_PHYSICAL_STORE_AUTH_ROOT_NAME[] =
+ #define CERT_SHA1_HASH_PROP_ID                     3
+ #define CERT_HASH_PROP_ID                          CERT_SHA1_HASH_PROP_ID
+ #define CERT_MD5_HASH_PROP_ID                      4
++#define CERT_SHA256_HASH_PROP_ID                   107
+ #define CERT_KEY_CONTEXT_PROP_ID                   5
+ #define CERT_KEY_SPEC_PROP_ID                      6
+ #define CERT_IE30_RESERVED_PROP_ID                 7
+
+--- a/dlls/crypt32/cert.c
++++ b/dlls/crypt32/cert.c
+@@ -560,6 +560,17 @@ static BOOL CertContext_GetProperty(cert_t *cert, DWORD dwPropId,
+              cert->ctx.pbCertEncoded, cert->ctx.cbCertEncoded, pvData,
+              pcbData);
+             break;
++        case CERT_SHA256_HASH_PROP_ID:
++            ret = CryptHashCertificate2(BCRYPT_SHA256_ALGORITHM, 0, NULL,
++             cert->ctx.pbCertEncoded, cert->ctx.cbCertEncoded, pvData,
++             pcbData);
++            if (ret && pvData)
++            {
++                CRYPT_DATA_BLOB blob = { *pcbData, pvData };
++
++                ret = CertContext_SetProperty(cert, dwPropId, 0, &blob);
++            }
++            break;
+         case CERT_SUBJECT_NAME_MD5_HASH_PROP_ID:
+             ret = CertContext_GetHashProp(cert, dwPropId, CALG_MD5,
+              cert->ctx.pCertInfo->Subject.pbData,
+@@ -748,6 +759,7 @@ static BOOL CertContext_SetProperty(cert_t *cert, DWORD dwPropId,
+         case CERT_HASH_PROP_ID:
+         case CERT_KEY_IDENTIFIER_PROP_ID:
+         case CERT_MD5_HASH_PROP_ID:
++        case CERT_SHA256_HASH_PROP_ID:
+         case CERT_NEXT_UPDATE_LOCATION_PROP_ID:
+         case CERT_PUBKEY_ALG_PARA_PROP_ID:
+         case CERT_PVK_FILE_PROP_ID:
+
+
+=== PATCH B: dwrite -- GetMatchingFonts (family overload) & AddMappings ===
+
+Root cause:
+- gpui-pre-windows/src/direct_write.rs:384 calls the (family, weight, stretch,
+  style) overload of IDWriteFontSet::GetMatchingFonts, which Wine stubs with
+  E_NOTIMPL.
+- gpui-pre-windows/src/direct_write.rs:395 calls
+  IDWriteFontFallbackBuilder::AddMappings, which Wine also stubs with E_NOTIMPL.
+  Note: Wine's system IDWriteFontFallback uses data.count == ~0u as a sentinel
+  pointing to the global system_fallback struct.
+
+--- a/dlls/dwrite/font.c
++++ b/dlls/dwrite/font.c
+@@ -7469,6 +7469,14 @@ static IDWriteLocalizedStrings * fontset_entry_get_property(struct dwrite_fontse
+         opentype_get_font_info_strings(&stream_desc, DWRITE_INFORMATIONAL_STRING_SUPPORTED_SCRIPT_LANGUAGE_TAG, &value);
+     else if (property == DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME)
+         opentype_get_font_info_strings(&stream_desc, DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES, &value);
++    else if (property == DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME)
++        opentype_get_font_info_strings(&stream_desc, DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES, &value);
++    else if (property == DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME)
++    {
++        opentype_get_font_info_strings(&stream_desc, DWRITE_INFORMATIONAL_STRING_TYPOGRAPHIC_FAMILY_NAMES, &value);
++        if (!value)
++            opentype_get_font_info_strings(&stream_desc, DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES, &value);
++    }
+     else
+         WARN("Unsupported property %u.\n", property);
+ 
+@@ -7639,9 +7647,55 @@ static BOOL fontset_entry_is_matching(struct dwrite_fontset_entry *entry, DWRITE
+ static HRESULT WINAPI dwritefontset_GetMatchingFonts_(IDWriteFontSet3 *iface, WCHAR const *family, DWRITE_FONT_WEIGHT weight,
+         DWRITE_FONT_STRETCH stretch,  DWRITE_FONT_STYLE style, IDWriteFontSet **fontset)
+ {
+-    FIXME("%p, %s, %d, %d, %d, %p.\n", iface, debugstr_w(family), weight, stretch, style, fontset);
++    struct dwrite_fontset *set = impl_from_IDWriteFontSet3(iface);
++    struct dwrite_fontset_entry **entries;
++    unsigned int i, matched_count = 0;
++    struct dwrite_fontset *object;
+ 
+-    return E_NOTIMPL;
++    TRACE("%p, %s, %d, %d, %d, %p.\n", iface, debugstr_w(family), weight, stretch, style, fontset);
++
++    if (!family || !fontset)
++        return E_INVALIDARG;
++
++    if (!(object = calloc(1, sizeof(*object))))
++        return E_OUTOFMEMORY;
++
++    if (set->count && !(entries = calloc(set->count, sizeof(*entries))))
++    {
++        free(object);
++        return E_OUTOFMEMORY;
++    }
++    if (!set->count)
++        entries = NULL;
++
++    for (i = 0; i < set->count; ++i)
++    {
++        IDWriteLocalizedStrings *value;
++        BOOL matched = FALSE;
++
++        if ((value = fontset_entry_get_property(set->entries[i], DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME)))
++        {
++            matched = localizedstrings_contains(value, family);
++            IDWriteLocalizedStrings_Release(value);
++        }
++        if (!matched && (value = fontset_entry_get_property(set->entries[i], DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME)))
++        {
++            matched = localizedstrings_contains(value, family);
++            IDWriteLocalizedStrings_Release(value);
++        }
++        if (matched)
++            entries[matched_count++] = addref_fontset_entry(set->entries[i]);
++    }
++
++    if (!matched_count)
++    {
++        free(entries);
++        entries = NULL;
++    }
++
++    init_fontset(object, set->factory, entries, matched_count, FALSE);
++    *fontset = (IDWriteFontSet *)&object->IDWriteFontSet3_iface;
++    return S_OK;
+ }
+
+--- a/dlls/dwrite/analyzer.c
++++ b/dlls/dwrite/analyzer.c
+@@ -2880,9 +2880,27 @@ failed:
+ 
+ static HRESULT WINAPI fontfallbackbuilder_AddMappings(IDWriteFontFallbackBuilder *iface, IDWriteFontFallback *fallback)
+ {
+-    FIXME("%p, %p stub.\n", iface, fallback);
++    struct dwrite_fontfallback *src;
++    const struct fallback_data *data;
++    size_t i;
+ 
+-    return E_NOTIMPL;
++    TRACE("%p, %p.\n", iface, fallback);
++
++    if (!fallback)
++        return E_INVALIDARG;
++
++    src = impl_from_IDWriteFontFallback1((IDWriteFontFallback1 *)fallback);
++    data = (src->data.count == ~0u) ? &system_fallback : &src->data;
++    for (i = 0; i < data->count; ++i)
++    {
++        const struct fallback_mapping *m = &data->mappings[i];
++        HRESULT hr = fontfallbackbuilder_AddMapping(iface, m->ranges, m->ranges_count,
++                (WCHAR const **)m->families, m->families_count, m->collection, NULL, NULL, m->scale);
++        if (FAILED(hr))
++            return hr;
++    }
++
++    return S_OK;
+ }
+
+
+=== PATCH C: directmanipulation -- Non-fatal S_OK stubs ===
+
+--- a/dlls/directmanipulation/directmanipulation.c
++++ b/dlls/directmanipulation/directmanipulation.c
+@@ -111,8 +111,8 @@ static HRESULT WINAPI update_manager_Update(...)
+-    FIXME("%p, %p\n", This, provider);
+-    return E_NOTIMPL;
++    TRACE("%p, %p\n", This, provider);
++    return S_OK;
+@@ -441,14 +441,14 @@ static HRESULT WINAPI viewport_Enable / viewport_Disable
+-    return E_NOTIMPL;
++    return S_OK;   (both Enable and Disable)
+@@ -617,14 +617,15 @@ static HRESULT WINAPI viewport_AddEventHandler / RemoveEventHandler
+-    return E_NOTIMPL;
++    if (cookie) *cookie = 1;
++    return S_OK;   (both AddEventHandler and RemoveEventHandler)
+@@ -774,14 +775,14 @@ static HRESULT WINAPI direct_manip_Activate / Deactivate
+-    return E_NOTIMPL;
++    return S_OK;   (both Activate and Deactivate)
+@@ -795,8 +796,9 @@ static HRESULT WINAPI direct_manip_ProcessInput(...)
+-    FIXME("%p, %p, %p\n", This, msg, handled);
+-    return E_NOTIMPL;
++    TRACE("%p, %p, %p\n", This, msg, handled);
++    if (handled) *handled = FALSE;
++    return S_OK;
+
+
+--------------------------------------------------------------------------------
+4. PREFIX SETUP & RUNTIME NOTES
+--------------------------------------------------------------------------------
+
+1) WebView2 Runtime:
+   - Installed official Microsoft Edge WebView2 Standalone x64
+     (MicrosoftEdgeWebView2RuntimeInstallerX64.exe /silent /install, v158.0.4370.45).
+   - Once installed once, the extracted folder can be symlinked into any Steam
+     game prefix with WEBVIEW2_BROWSER_EXECUTABLE_FOLDER plus the registry key:
+     HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\
+     {F3017226-FE2A-4295-8BDF-00C3A9A7E4C5} ("pv" & "location").
+
+2) Steam Library Discovery:
+   - Proton prefixes only include stub C:\Program Files (x86)\Steam\steam.exe.
+   - Converting Linux paths in ~/.local/share/Steam/steamapps/libraryfolders.vdf
+     to Z:\\... and symlinking config/loginusers.vdf lets Impulse detect all
+     installed Steam games automatically in ~7 ms.
+
+3) Keyboard Layout Registry Key (fixes gpui-pre-windows/src/platform.rs:557):
+   - Adding "Layout Text"="US" under
+     HKLM\System\CurrentControlSet\Control\Keyboard Layouts\00000409
+     eliminates the File not found (0x80070002) startup error.
+
+4) Same-Prefix Execution inside Steam Pressure-Vessel:
+   - Impulse must share the exact same wineserver and STEAM_COMPAT_DATA_PATH as
+     the target Steam game so process injection works.
+   - Wrapping the exe passed to `proton waitforexitandrun` with a tiny silent
+     Win64 (-mwindows) helper spawns Impulse and the game side-by-side inside
+     SteamLinuxRuntime_sniper, keeping all game saves, mods, Steam Overlay,
+     ntsync, and NVIDIA DLSS/MFG intact.
+
+5) Comparison vs Official Wand 12 Client:
+   - Official Wand.exe also requires .NET Framework 4.8, NuGet DWriteCore.dll,
+     and a genuine Microsoft-signed Windows version.dll (because
+     WandAuxiliaryService.exe runs WinVerifyTrust on system32\version.dll).
+   - Impulse requires NONE of .NET 4.8, DWriteCore.dll, or Electron!
+
+
+--------------------------------------------------------------------------------
+5. VERIFIED CLEAN STARTUP LOG (ZERO ERRORS)
+--------------------------------------------------------------------------------
+
+2026-12-02 14:11:15.952 INFO  app - Impulse 0.8.1 (x86_64) on Windows 21H1 build 22000
+2026-12-02 14:11:17.586 INFO  wand::provider - Session: restored, expires in 14 d
+2026-12-02 14:11:17.608 DEBUG launchers - steam: 6 apps in 6.9763ms
+2026-12-02 14:11:17.640 DEBUG client::library - wand:117654 [Launcher(StoreId("steam:3751950"))] v1785180595 @ Z:\home\<user>\.local\share\Steam\steamapps\common\Assassin's Creed Black Flag Resynced
+2026-12-02 14:11:17.641 DEBUG client::library - wand:45978 [Launcher(StoreId("steam:1091500"))] v1792368047 @ Z:\home\<user>\.local\share\Steam\steamapps\common\Cyberpunk 2077
+2026-12-02 14:11:17.641 INFO  client::library - Library: 2 installed in 41.6839ms: STEAM 2
+2026-12-02 14:11:17.664 DEBUG wand::provider - catalog is up to date
+
+--------------------------------------------------------------------------------
+6. IN-GAME SWAPCHAIN OVERLAY FIX (PATCH D: dwmapi.dll DWMWA_CLOAK)
+--------------------------------------------------------------------------------
+
+Impulse's internal in-game overlay (crates/wand/src/overlay +
+crates/shell/src/overlay/inside.rs) ALREADY hooks Cyberpunk 2077's D3D12
+swapchain and mirrors GPUI frames directly into the game!
+
+Why clicking the overlay kicked back to the second monitor on stock Wine:
+- inside::enter() calls topmost::cloak(hwnd, true) -> DwmSetWindowAttribute
+  (hwnd, DWMWA_CLOAK, TRUE) to keep Impulse's real window invisible and
+  un-activatable while mirroring its rendered frames into the game's swapchain.
+- Wine's dwmapi.dll stubs DwmSetWindowAttribute as a no-op, so Impulse's real
+  window stayed visible/activatable; clicking caused GetForegroundWindow() ==
+  impulse_hwnd, which triggered overlay/mod.rs:347 to call inside::leave() and
+  snap Impulse back to the second monitor.
+
+Fix in Wine 11.0 dlls/dwmapi/dwmapi_main.c (Patch D):
+- Implement DWMWA_CLOAK (13) in DwmSetWindowAttribute by saving the window's
+  original GWL_EXSTYLE in a window property, setting
+  WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE with
+  SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA) when cloaked, and restoring
+  opacity + original GWL_EXSTYLE when uncloaked.
+- This keeps IsWindowVisible(hwnd) == TRUE (so GPUI keeps rendering mirrored
+  frames at full FPS) while making Impulse's desktop window 100% invisible,
+  click-through, and unable to steal focus from the game!

@@ -1,0 +1,42 @@
+diff --git a/dlls/crypt32/cert.c b/dlls/crypt32/cert.c
+index 7f8f496..774a1da 100644
+--- a/dlls/crypt32/cert.c
++++ b/dlls/crypt32/cert.c
+@@ -560,6 +560,17 @@ static BOOL CertContext_GetProperty(cert_t *cert, DWORD dwPropId,
+              cert->ctx.pbCertEncoded, cert->ctx.cbCertEncoded, pvData,
+              pcbData);
+             break;
++        case CERT_SHA256_HASH_PROP_ID:
++            ret = CryptHashCertificate2(BCRYPT_SHA256_ALGORITHM, 0, NULL,
++             cert->ctx.pbCertEncoded, cert->ctx.cbCertEncoded, pvData,
++             pcbData);
++            if (ret && pvData)
++            {
++                CRYPT_DATA_BLOB blob = { *pcbData, pvData };
++
++                ret = CertContext_SetProperty(cert, dwPropId, 0, &blob);
++            }
++            break;
+         case CERT_SUBJECT_NAME_MD5_HASH_PROP_ID:
+             ret = CertContext_GetHashProp(cert, dwPropId, CALG_MD5,
+              cert->ctx.pCertInfo->Subject.pbData,
+@@ -748,6 +759,7 @@ static BOOL CertContext_SetProperty(cert_t *cert, DWORD dwPropId,
+         case CERT_HASH_PROP_ID:
+         case CERT_KEY_IDENTIFIER_PROP_ID:
+         case CERT_MD5_HASH_PROP_ID:
++        case CERT_SHA256_HASH_PROP_ID:
+         case CERT_NEXT_UPDATE_LOCATION_PROP_ID:
+         case CERT_PUBKEY_ALG_PARA_PROP_ID:
+         case CERT_PVK_FILE_PROP_ID:
+diff --git a/include/wincrypt.h b/include/wincrypt.h
+index e3a7ad0..44c9a18 100644
+--- a/include/wincrypt.h
++++ b/include/wincrypt.h
+@@ -2538,6 +2538,7 @@ static const WCHAR CERT_PHYSICAL_STORE_AUTH_ROOT_NAME[] =
+ #define CERT_SHA1_HASH_PROP_ID                     3
+ #define CERT_HASH_PROP_ID                          CERT_SHA1_HASH_PROP_ID
+ #define CERT_MD5_HASH_PROP_ID                      4
++#define CERT_SHA256_HASH_PROP_ID                       107
+ #define CERT_KEY_CONTEXT_PROP_ID                   5
+ #define CERT_KEY_SPEC_PROP_ID                      6
+ #define CERT_IE30_RESERVED_PROP_ID                 7
